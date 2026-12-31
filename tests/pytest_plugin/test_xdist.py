@@ -4,8 +4,8 @@
 
 """Tests focused on running cocotb tests with the pytest-xdist plugin.
 
-Pytest-xdist schedules whole test items. The cocotb runner (implicit test function that runs HDL simulation) is
-replicated once per worker and each replica runs only its own shard of cocotb tests.
+Cocotb tests are regular test items for pytest-xdist, so it distributes them between workers. Each worker
+starts its own HDL simulation for the cocotb runner of cocotb tests that were scheduled to it.
 """
 
 from __future__ import annotations
@@ -14,8 +14,6 @@ from textwrap import dedent
 
 import pytest
 from pytest import Pytester, RunResult
-
-from cocotb_tools.pytest._controller import _add_shard_to_name
 
 pytest.importorskip("xdist")
 
@@ -59,12 +57,6 @@ def _records(pytester: Pytester, name: str) -> list[tuple[str, str]]:
     return [(line.split()[0], line.split()[1]) for line in lines]
 
 
-def test_pytest_plugin_xdist_shard_name() -> None:
-    """Test names of replicated cocotb runners."""
-    assert _add_shard_to_name("dut", 0) == "dut[shard0]"
-    assert _add_shard_to_name("dut[a-b]", 3) == "dut[a-b-shard3]"
-
-
 @pytest.mark.simulator_required
 def test_pytest_plugin_xdist_distribute_tests(pytester: Pytester) -> None:
     """Test that cocotb tests from the same cocotb runner are distributed between workers."""
@@ -89,18 +81,18 @@ def test_pytest_plugin_xdist_distribute_tests(pytester: Pytester) -> None:
 
 @pytest.mark.simulator_required
 def test_pytest_plugin_xdist_stable_test_identifiers(pytester: Pytester) -> None:
-    """Test that identifiers of cocotb tests do not depend on number of workers and shards."""
+    """Test that identifiers of cocotb tests do not depend on number of workers."""
     _make_module(pytester, "test_ids", 2)
 
     result: RunResult = pytester.runpytest_subprocess("-n", "2", "-v")
     assert not result.ret
-    result.stdout.fnmatch_lines(["*test_ids.py::dut::test_ids.test_0 PASSED*"])
-    result.stdout.no_fnmatch_line("*::dut[[]shard*]::*")
+    result.stdout.fnmatch_lines(["*PASSED test_ids.py::dut::test_ids.test_0*"])
+    result.stdout.no_fnmatch_line("*shard*")
 
 
 @pytest.mark.simulator_required
-def test_pytest_plugin_xdist_one_worker_no_replicas(pytester: Pytester) -> None:
-    """Test that cocotb runner is not replicated with a single worker."""
+def test_pytest_plugin_xdist_one_worker(pytester: Pytester) -> None:
+    """Test that a single worker runs all cocotb tests."""
     _make_module(pytester, "test_one", 3)
 
     result: RunResult = pytester.runpytest_subprocess("-n", "1", "-v")
@@ -113,7 +105,7 @@ def test_pytest_plugin_xdist_one_worker_no_replicas(pytester: Pytester) -> None:
 
 @pytest.mark.simulator_required
 def test_pytest_plugin_xdist_more_workers_than_tests(pytester: Pytester) -> None:
-    """Test that shards without any cocotb test do not fail."""
+    """Test that workers without any cocotb test do not fail."""
     _make_module(pytester, "test_few", 2)
 
     result: RunResult = pytester.runpytest_subprocess("-n", "4")
@@ -128,7 +120,7 @@ def test_pytest_plugin_xdist_more_workers_than_tests(pytester: Pytester) -> None
 
 @pytest.mark.simulator_required
 def test_pytest_plugin_xdist_failed_test(pytester: Pytester) -> None:
-    """Test that failed cocotb test in one shard is reported and does not stop other shards."""
+    """Test that failed cocotb test on one worker is reported and does not stop other tests."""
     _make_module(pytester, "test_fail", 4, fail=1)
 
     result: RunResult = pytester.runpytest_subprocess("-n", "2")
@@ -139,7 +131,7 @@ def test_pytest_plugin_xdist_failed_test(pytester: Pytester) -> None:
 
 @pytest.mark.simulator_required
 def test_pytest_plugin_xdist_collect_only(pytester: Pytester) -> None:
-    """Test that collecting only with workers lists each cocotb test once, without shards."""
+    """Test that collecting only with workers lists each cocotb test once."""
     _make_module(pytester, "test_co", 3)
 
     result: RunResult = pytester.runpytest_subprocess("-n", "2", "--collect-only")

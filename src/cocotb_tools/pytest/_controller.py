@@ -9,51 +9,53 @@ pytest sub-process (simulator).
 
 Main responsibilities for this internal plugin are:
 
-* Binding collected cocotb tests to cocotb runners
-* Handling test reports received from pytest sub-process (simulator) over IPC (Inter-Process Communication)
+* Creating cocotb runners (one per DUT fixture and per parameter set of it) that collect cocotb tests from
+  HDL simulations and manage them (start, stop)
+* Forwarding pytest phases (setup, call, teardown) of cocotb tests to HDL simulation with RPC requests
+* Using test reports created by HDL simulation as test reports of cocotb tests
 * Combining (mangling) identifiers from cocotb runner with cocotb test to generate new unique identifier
 * Attaching additional properties about cocotb tests in JUnit XML tests report
-* Distributing cocotb tests from the same cocotb runner between pytest-xdist workers. Pytest-xdist schedules whole
-  test items, so cocotb runner is replicated once per worker. Each replica runs only its own subset (shard) of
-  cocotb tests selected by the pytest sub-process (simulator)
+
+Because cocotb tests are regular test items for the main pytest parent process, selecting them (``-k``, ``-m``,
+node identifiers) and distributing them (pytest-xdist) works as for any other test. Each pytest-xdist worker
+starts its own HDL simulation for cocotb runners of cocotb tests that were scheduled to it.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import shlex
-from collections.abc import Generator, Iterable
+from collections.abc import Generator, Iterable, Sequence
 from inspect import isasyncgenfunction, iscoroutinefunction
-from multiprocessing.connection import Client, Listener
 from pathlib import Path
-from subprocess import run
-from threading import RLock, Thread
 from typing import Any
 from warnings import warn
 
 from _pytest.fixtures import FuncFixtureInfo
-from _pytest.scope import Scope
 from pytest import (
+    CallInfo,
     Class,
     Collector,
-    CollectReport,
     Config,
-    ExceptionInfo,
-    ExitCode,
     FixtureDef,
     Function,
     Item,
     Module,
     Package,
     Session,
-    StashKey,
     TestReport,
     hookimpl,
 )
 
 import cocotb
-from cocotb_tools import _env
-from cocotb_tools.pytest._collector import CocotbRunner
+from cocotb_tools.pytest._collector import (
+    REPORTS,
+    CocotbRunner,
+    CocotbTest,
+    RemoteTestFailed,
+)
+from cocotb_tools.pytest._dut import DUT_PARAMS_ENV, get_param_id, get_scoped_params
 from cocotb_tools.pytest._handle import MockSimHandle
 from cocotb_tools.pytest._junitxml import JUnitXML
 
@@ -65,16 +67,8 @@ SCOPES: dict[str, type] = {
     "class": Class,
 }
 
-#: Shard of cocotb tests run by cocotb runner replica: (index, count, node identifier of original cocotb runner).
-#: It is attached to each replicated cocotb runner when pytest-xdist is used.
-SHARD: StashKey[tuple[int, int, str]] = StashKey()
-
-#: Environment variables read by pytest sub-process (simulator) to select shard of cocotb tests.
-SHARD_INDEX_ENV: str = "COCOTB_PYTEST_SHARD_INDEX"
-SHARD_COUNT_ENV: str = "COCOTB_PYTEST_SHARD_COUNT"
-
-#: Environment variable with node identifier of original cocotb runner (without shard).
-#: Cocotb test identifiers must not depend on number of pytest-xdist workers.
+#: Environment variable with node identifier of cocotb runner. Used by pytest sub-process (simulator) to generate
+#: identifiers of cocotb tests.
 NODEID_ENV: str = "COCOTB_PYTEST_NODEID"
 
 #: List of cocotb options to set as environment variable.
@@ -109,32 +103,6 @@ class Controller:
 
         # Detect if fixture was already seen (nodeid, fixture_name)
         self._seen: set[tuple[str, str]] = set()
-
-        # Pytest is printing test results in real-time when test finished execution
-        # With default capturing mode (fd), it will print '.', 's', 'x', 'F', 'E' per test
-        # The main pytest process will run test functions that will run HDL simulations (aka runners)
-        # Each HDL simulation will take some time and it will execute N cocotb tests
-        # To print test results in real-time from running cocotb tests,
-        # we need a separate single thread that will run in parallel to running HDL simulation and
-        # receive test reports from it
-        # On top of that, xdist will schedule HDL simulations in separate processes
-        # producing cocotb test reports in parallel and independently to each other
-        self._listener: Listener
-        self._thread: Thread | None = None
-
-        # RLock (Reentrant Lock) is needed to protect resources in other plugins
-        # when the running thread will invoke the pytest_runtest_logreport hook to
-        # notify other plugins about new cocotb test result received from HDL simulator
-        # Pytest hooks can be wrapped and called recursively
-        self._lock = RLock()
-
-        # Create only a single reporter service in the main parent process
-        # In case when plugin is used with xdist, it must be created within xdist dsession to
-        # receive test results from xdist workers
-        if not _env.exists("COCOTB_PYTEST_REPORTER_ADDRESS"):
-            self._listener = Listener()
-            self._thread = Thread(target=self._handle_test_reports)
-            os.environ["COCOTB_PYTEST_REPORTER_ADDRESS"] = str(self._listener.address)
 
     @hookimpl(tryfirst=True)
     def pytest_configure(self, config: Config) -> None:
@@ -222,23 +190,8 @@ class Controller:
 
     @hookimpl(tryfirst=True)
     def pytest_sessionstart(self, session: Session) -> None:
-        """Start thread to receive test reports from pytest sub-process (simulator)."""
+        """Register JUnit XML extension."""
         JUnitXML.register(session.config)
-
-        if self._thread:
-            self._thread.start()
-
-    @hookimpl(tryfirst=True)
-    def pytest_sessionfinish(
-        self, session: Session, exitstatus: int | ExitCode
-    ) -> None:
-        """Stop started thread."""
-        if self._thread:
-            with Client(address=self._listener.address) as client:
-                client.send(None)  # notify _run thread to exit
-
-            self._thread.join()
-            self._listener.close()
 
     def _collect(
         self, collector: Module | Class, item: Item | Collector
@@ -294,25 +247,25 @@ class Controller:
             fixture_name = info.argnames[0]
 
         # Fixtures can be stacked, last fixture is passed as argument to test function
-        fixturedef = info.name2fixturedefs[fixture_name][-1]
-        scope: str = fixturedef.scope
+        fixturedefs: Sequence[FixtureDef] = info.name2fixturedefs[fixture_name]
+        scope: str = fixturedefs[-1].scope
         name: str = fixture_name
 
         parent: Any = (
             item.parent if scope == "function" else item.getparent(SCOPES[scope])
         )
 
-        # Fixture can be parametrized as well, generate name with [param...] brackets (pytest style)
+        # Fixture can be parametrized as well, generate name with [param...] brackets (pytest style).
+        # Each parameter set is a separate cocotb runner with its own HDL simulation.
         callspec = getattr(item, "callspec", None)
-        params: list[str] = []
+        dut_params: dict[str, int] = get_scoped_params(callspec, scope)
 
-        if callspec:
-            for arg, callscope in callspec._arg2scope.items():
-                if callscope >= Scope(scope):
-                    params.append(str(callspec.params[arg]))
-
-        if params:
-            name += "[" + "-".join(params) + "]"
+        if dut_params:
+            ids = [
+                get_param_id(callspec, arg, info.name2fixturedefs.get(arg))
+                for arg in dut_params
+            ]
+            name += "[" + "-".join(ids) + "]"
 
         # DUT fixtures should be called once per scope
         # For example, DUT fixture with module scope should be used only once for that module
@@ -324,27 +277,19 @@ class Controller:
         self._seen.add(seen)
         argnames: tuple[str, ...] = (fixture_name,)
 
-        # Collecting only does not run cocotb tests, no need to distribute them between workers
-        workers: int = 1 if self._collectonly else _get_workers(self._config)
-
-        # Node identifier of cocotb runner without shard, it is used to generate stable cocotb test identifiers
+        # Node identifier of cocotb runner, it is used to generate identifiers of cocotb tests
         runner_nodeid: str = f"{parent.nodeid}::{name}" if parent.nodeid else name
 
-        items: list[Item | Collector] = []
-
-        for shard in range(workers):
-            # With one worker, keep the name of cocotb runner unchanged
-            shard_name: str = name
-
-            if workers > 1:
-                shard_name = _add_shard_to_name(name, shard)
-
-            runner = Function.from_parent(
-                parent=parent,
-                name=shard_name,
-                originalname=fixture_name,
-                callobj=run_simulation,
+        return [
+            CocotbRunner.from_parent(
+                parent=collector,
+                name=name,
                 callspec=callspec,
+                environment={
+                    # Only cocotb tests of this cocotb runner will be collected and run by HDL simulation
+                    NODEID_ENV: runner_nodeid,
+                    DUT_PARAMS_ENV: json.dumps(dut_params),
+                },
                 fixtureinfo=FuncFixtureInfo(
                     argnames=argnames,
                     initialnames=argnames,
@@ -352,50 +297,64 @@ class Controller:
                     name2fixturedefs=info.name2fixturedefs,
                 ),
             )
-
-            runner.add_marker("cocotb")
-            runner.keywords["cocotb_runner"] = True
-
-            if workers > 1:
-                runner.stash[SHARD] = (shard, workers, runner_nodeid)
-
-            if self._collectonly:
-                # If only collecting tests, return collected cocotb tests directly from HDL simulation
-                items.append(
-                    CocotbRunner.from_parent(
-                        parent=collector, name=runner.name, item=runner
-                    )
-                )
-            else:
-                # Run cocotb tests directly from cocotb runner (HDL simulation)
-                items.append(runner)
-
-        return items
+        ]
 
     @hookimpl(wrapper=True)
-    def pytest_runtest_call(self, item: Item) -> Generator[None, object, object]:
-        """Tell pytest sub-process (simulator) which shard of cocotb tests must be run by replicated cocotb runner.
+    def pytest_runtest_teardown(
+        self, item: Item, nextitem: Item | None
+    ) -> Generator[None, object, object]:
+        """Run teardown phase of cocotb test in HDL simulation, before tearing down fixtures of main pytest process.
 
         Args:
-            item: Test item that is going to be called.
+            item: Test item that is going to be torn down.
+            nextitem: The scheduled-to-be-next test item (or :data:`None`).
         """
-        shard: tuple[int, int, str] | None = item.stash.get(SHARD, None)
+        error: Exception | None = None
 
-        if shard is None:
-            return (yield)
+        if isinstance(item, CocotbTest):
+            try:
+                item.teardown_remote(nextitem)
+            except Exception as exception:
+                error = exception  # still release fixtures of main pytest process
 
-        index, count, nodeid = shard
+        result = yield
 
-        os.environ[SHARD_INDEX_ENV] = str(index)
-        os.environ[SHARD_COUNT_ENV] = str(count)
-        os.environ[NODEID_ENV] = nodeid
+        if error is not None:
+            raise error
 
-        try:
-            return (yield)
-        finally:
-            del os.environ[SHARD_INDEX_ENV]
-            del os.environ[SHARD_COUNT_ENV]
-            del os.environ[NODEID_ENV]
+        return result
+
+    @hookimpl(wrapper=True)
+    def pytest_runtest_makereport(
+        self, item: Item, call: CallInfo[None]
+    ) -> Generator[None, TestReport, TestReport]:
+        """Use test report created by HDL simulation as test report of cocotb test.
+
+        It has everything: details about failure, captured output and logs, simulation time, properties, xfail.
+
+        Args:
+            item: The item (test).
+            call: Information about the test phase (setup, call, teardown).
+
+        Returns:
+            Test report from HDL simulation. If the main pytest process failed in the same phase,
+            for example when releasing fixtures, and HDL simulation did not report a failure,
+            test report about that failure.
+        """
+        report: TestReport = yield
+
+        if not isinstance(item, CocotbTest):
+            return report
+
+        remote: TestReport | None = item.stash.get(REPORTS, {}).get(call.when, None)
+
+        if remote is None:
+            return report
+
+        if call.excinfo is None or isinstance(call.excinfo.value, RemoteTestFailed):
+            return remote
+
+        return remote if remote.failed else report
 
     def pytest_fixture_setup(
         self, fixturedef: FixtureDef, request: Any
@@ -420,97 +379,6 @@ class Controller:
             return True
 
         return None
-
-    @hookimpl(tryfirst=True, wrapper=True)
-    def pytest_runtest_logreport(
-        self, report: TestReport
-    ) -> Generator[None, None, None]:
-        with self._lock:
-            yield
-
-    def _handle_test_reports(self) -> None:
-        """Main thread for receiving cocotb test reports from pytest sub-process (simulator)."""
-        config: Config = self._config
-        hook = config.hook
-
-        while True:
-            try:
-                with self._listener.accept() as connection:
-                    data: dict[str, Any] | None = connection.recv()
-
-                    if data is None:
-                        return  # terminate thread
-
-                    report: CollectReport | TestReport | None = (
-                        hook.pytest_report_from_serializable(config=config, data=data)
-                    )
-
-                    if isinstance(report, TestReport):
-                        hook.pytest_runtest_logreport(report=report)
-
-            except BaseException:
-                self._notify_exception(ExceptionInfo.from_current())
-
-    def _notify_exception(self, excinfo: ExceptionInfo) -> None:
-        self._config.notify_exception(excinfo, self._config.option)
-
-
-def run_simulation(**kwargs: Any) -> None:
-    """Run simulation."""
-    __tracebackhide__ = True
-
-    # Pytest is passing values from fixtures as named arguments
-    # Plugin ensures that created test function will have only one fixture
-    name, sim = list(kwargs.items())[0]
-
-    if callable(sim):
-        sim()
-    elif isinstance(sim, str):
-        run(sim, check=True, shell=True)
-    else:
-        try:
-            cmd = [str(arg) for arg in sim]
-        except (TypeError, ValueError):
-            raise TypeError(
-                f"Unsupported result type {type(sim)!r} from DUT fixture {name!r}"
-            ) from None
-        else:
-            run(cmd, check=True)
-
-
-def _get_workers(config: Config) -> int:
-    """Get number of pytest-xdist workers.
-
-    Args:
-        config: Pytest configuration object.
-
-    Returns:
-        Number of pytest-xdist workers. If pytest-xdist is not used, it returns 1.
-    """
-    # Only pytest-xdist workers collect tests and have this attribute.
-    # The main pytest process (controller) that schedules tests to workers is not collecting tests.
-    workerinput: dict[str, Any] | None = getattr(config, "workerinput", None)
-
-    if not workerinput:
-        return 1
-
-    return max(int(workerinput.get("workercount", 1)), 1)
-
-
-def _add_shard_to_name(name: str, shard: int) -> str:
-    """Add shard to the name of cocotb runner, pytest style: ``name[shard0]`` or ``name[param-shard0]``.
-
-    Args:
-        name: Name of cocotb runner, with optional parameters in brackets.
-        shard: Index of shard.
-
-    Returns:
-        Name of cocotb runner replica.
-    """
-    if name.endswith("]"):
-        return f"{name[:-1]}-shard{shard}]"
-
-    return f"{name}[shard{shard}]"
 
 
 def _runner_fixtures(info: FuncFixtureInfo, dut_fixture: str) -> list[str]:

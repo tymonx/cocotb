@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from typing import cast
 
@@ -13,6 +14,7 @@ import cocotb
 import cocotb.regression
 from cocotb_tools import _env
 from cocotb_tools.pytest._regression import RegressionManager
+from cocotb_tools.pytest._rpc import RPC_IDLE_TIMEOUT
 
 
 def run_regression() -> None:
@@ -25,11 +27,8 @@ def run_regression() -> None:
     manager: RegressionManager = RegressionManager(
         # Use the same command line arguments as from the main pytest parent process
         *_env.as_args("COCOTB_PYTEST_ARGS"),
-        # Node identifier of simulation process
-        # Replicated cocotb runner (pytest-xdist) provides node identifier of original cocotb runner
-        # to keep identifiers of cocotb tests independent from the number of pytest-xdist workers
-        nodeid=_env.as_str("COCOTB_PYTEST_NODEID")
-        or _env.as_str("PYTEST_CURRENT_TEST").removesuffix(" (call)"),
+        # Node identifier of cocotb runner, cocotb tests are identified by it
+        nodeid=_env.as_str("COCOTB_PYTEST_NODEID"),
         # Provide list of test modules (Python modules with cocotb tests) to be loaded
         test_modules=_env.as_list("COCOTB_TEST_MODULES"),
         # Cocotb runner is using generated JUnit XML results file to determine
@@ -38,8 +37,6 @@ def run_regression() -> None:
         xmlpath=_env.as_str("COCOTB_RESULTS_FILE"),
         # Path to directory location from where pytest was invoked
         invocation_dir=_env.as_path("COCOTB_PYTEST_DIR"),
-        # IPC address (Unix socket, Windows pipe, TCP, ...) to tests reporter
-        reporter_address=_env.as_str("COCOTB_PYTEST_REPORTER_ADDRESS"),
         # Name of HDL top level design
         toplevel=_env.as_str("COCOTB_TOPLEVEL"),
         # Initialization value for the random generator
@@ -52,9 +49,18 @@ def run_regression() -> None:
         collect_only=_env.as_bool("COCOTB_PYTEST_COLLECT_ONLY"),
         # Path to NDJSON file where to store reports (one line per Python module) about collected tests
         collect_report_file=_env.as_str("COCOTB_PYTEST_COLLECT_REPORT_FILE"),
-        # Run only a subset (shard) of collected cocotb tests, used by replicated cocotb runner (pytest-xdist)
-        shard_index=_env.as_int("COCOTB_PYTEST_SHARD_INDEX", 0),
-        shard_count=_env.as_int("COCOTB_PYTEST_SHARD_COUNT", 1),
+        # Run only cocotb tests that belong to the cocotb runner (parametrized DUT fixture creates many runners)
+        dut_params=(
+            json.loads(_env.as_str("COCOTB_PYTEST_DUT_PARAMS"))
+            if _env.exists("COCOTB_PYTEST_DUT_PARAMS")
+            else None
+        ),
+        # Serve RPC requests from the main pytest parent process, instead of running cocotb tests on its own
+        rpc_address_file=_env.as_str("COCOTB_PYTEST_RPC_ADDRESS_FILE"),
+        # Stop when the main pytest parent process is gone
+        idle_timeout=float(
+            _env.as_str("COCOTB_PYTEST_RPC_IDLE_TIMEOUT") or RPC_IDLE_TIMEOUT
+        ),
     )
 
     cocotb.regression._manager_inst = cast(

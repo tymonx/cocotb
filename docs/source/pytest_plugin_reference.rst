@@ -108,14 +108,18 @@ Test Identifiers
       - ``<module path>::<DUT fixture name>::<module>.<test name>``
     * - Parametrized cocotb test
       - ``<module path>::<DUT fixture name>::<module>.<test name>[<id>]``
-    * - Replicated cocotb runner (with `pytest-xdist`_)
-      - ``<module path>::<DUT fixture name>[shard<N>]``
+    * - Cocotb runner of parametrized DUT fixture
+      - ``<module path>::<DUT fixture name>[<id>]``
 
 Example: ``tests/test_dff.py::dut::test_dff.test_capture[42]``.
 Identifiers of cocotb tests do not depend on the number of `pytest-xdist`_ workers.
 
-Pytest reports cocotb runners as ``cocotb runner`` in the summary line and as ``COCOTB RUNNER`` in verbose output.
-Failures of cocotb runners are printed first under ``COCOTB RUNNER FAILURES``.
+A parametrized DUT fixture creates a separate cocotb runner for each parameter set,
+named with the identifier of the parameter set (``pytest.param(id=...)``, ``ids`` or the value).
+Each runs only the cocotb tests of its own parameter set.
+
+An error in a cocotb runner (for example the build of the HDL design failed) is reported as a setup error of
+its cocotb tests.
 
 
 .. _pytest-plugin-options:

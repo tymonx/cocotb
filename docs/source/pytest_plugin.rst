@@ -145,10 +145,9 @@ Run it:
     PASSED tests/test_dff.py::dut::test_dff.test_capture[1]
     PASSED tests/test_dff.py::dut::test_dff.test_capture[42]
     PASSED tests/test_dff.py::dut::test_dff.test_capture[255]
-    ================== 4 passed, 1 cocotb runner passed in 1.05s ===================
+    ============================== 4 passed in 1.05s ===============================
 
 The plugin built the design, started the simulator and ran all four cocotb tests.
-It also reports the *cocotb runner* (``tests/test_dff.py::dut``), the step that builds the design and runs the simulation.
 You can list what the simulator will run without running the tests:
 
 .. code:: shell
@@ -230,7 +229,7 @@ The value it returns can be:
 The command must start a simulator with cocotb.
 See :ref:`custom-flows` for how to do that.
 The plugin passes its configuration to the command with ``COCOTB_*`` environment variables.
-If the command fails, the cocotb runner fails and its output is shown under ``COCOTB RUNNER FAILURES``.
+If the simulator does not start, the cocotb tests of that DUT fixture fail with a setup error and the output of the simulator is shown.
 
 
 Set up and tear down the DUT with fixtures
@@ -327,8 +326,8 @@ Run again with the same seed, and optionally enable waveforms or the simulator G
 See the results of cocotb tests
 -------------------------------
 
-By default pytest shows one result for the cocotb runner.
-List every cocotb test in the pytest summary with ``-r``, or watch results live together with the simulator output with ``-s``:
+Pytest shows the result of every cocotb test.
+List them in the pytest summary with ``-r``, or watch results live together with the simulator output with ``-s``:
 
 .. code:: shell
 
@@ -365,22 +364,19 @@ To only look at test names without building the design or starting a simulator, 
 ``--cocotb-collect-without-runner``.
 The result can differ from a real run, because the DUT is not available.
 
-When running tests, ``-k`` and ``-m`` are first applied to the cocotb runner (its file, directory and DUT fixture name)
-and then by the simulator to cocotb tests.
-Use them to exclude tests:
+Cocotb tests are regular pytest tests, so every selection method works for them: expressions (``-k``, ``-m``),
+node identifiers and ``--deselect``:
 
 .. code:: shell
 
-    pytest -k "not capture"
+    pytest -k "capture and 42"
     pytest -m "not slow"
+    pytest "tests/test_dff.py::dut::test_dff.test_capture[42]"
+    pytest --deselect "tests/test_dff.py::dut::test_dff.test_reset"
 
-To run only some cocotb tests, pass a selection to the pytest instance that runs inside the simulator:
+Markers of cocotb tests (for example a custom ``slow`` marker) are visible to ``-m``.
 
-.. code:: shell
-
-    pytest -k test_dff --cocotb-pytest-args="-k 'test_capture and 42'"
-
-See :ref:`pytest-plugin-selection` for why selection works this way.
+See :ref:`pytest-plugin-selection` for how it works.
 
 
 Run tests in parallel
@@ -392,8 +388,8 @@ Install `pytest-xdist`_ and use ``-n``:
 
     pytest -n 4
 
-The plugin runs the cocotb tests of one design in all workers: every worker builds the design in its own directory
-and runs its share of the cocotb tests.
+The cocotb tests of one design are distributed between workers: every worker builds the design in its own directory
+and runs the cocotb tests that were scheduled to it.
 Every cocotb test runs exactly once and test identifiers do not change.
 See :ref:`pytest-plugin-parallel` for details and limitations.
 
@@ -441,54 +437,54 @@ Cocotb tests must run *inside* the simulator, but you start ``pytest`` outside o
 So the plugin runs pytest twice, in two processes that complement each other.
 
 The main process is the ``pytest`` you started.
-It does not run cocotb tests.
-For each DUT fixture it creates one test item, the *cocotb runner* (``dut`` in the tutorial).
-Running the cocotb runner builds the design and starts the simulator.
-The main process also receives results from the simulator and reports them as if they were produced locally,
-so other pytest plugins (JUnit XML, ``-rA``, ...) see every cocotb test.
+For each DUT fixture it creates a *cocotb runner* (``dut`` in the tutorial).
+The cocotb runner builds the design, starts the simulator in the background and keeps it running
+as long as the cocotb tests of that cocotb runner are running.
+Cocotb tests are regular pytest tests for the main process, so selecting them, ordering them, stopping on first failure
+(``-x``) and plugins like `pytest-xdist`_ work as for any other test.
+The main process runs setup, call and teardown of each cocotb test by asking the simulator to do it with RPC
+(Remote Procedure Call, :mod:`xmlrpc`), and uses the test report it receives as the report of that cocotb test.
+Other pytest plugins (JUnit XML, ``-rA``, ...) see every cocotb test.
 
 The second pytest runs inside the simulator.
-It imports your test modules, collects cocotb tests, sets up fixtures, runs tests (``async`` fixtures and tests are run by cocotb)
-and sends each test report to the main process over IPC (Inter-Process Communication).
-Both processes use the same command line arguments, so options like ``-k``, ``-m``, ``-v`` or ``-s`` apply to both.
+It imports your test modules, collects cocotb tests, and waits for requests from the main process.
+It sets up fixtures, runs tests (``async`` fixtures and tests are run by cocotb) and tears them down on request.
+Both processes use the same command line arguments, so options like ``-v`` or ``-s`` apply to both.
 
 Cocotb tests are named after their cocotb runner and Python module:
 ``tests/test_dff.py::dut::test_dff.test_capture[42]``.
 
-When you use ``--collect-only``, the main process runs each cocotb runner with ``--collect-only``,
-so the simulator only collects tests and reports their names.
+Cocotb tests must be known before they are run, so selection and ordering can be applied.
+The main process runs each cocotb runner with ``--collect-only`` first: the simulator only collects tests and reports
+their names, markers and keywords, and exits.
 That is why collecting needs the HDL design to be built.
 
 .. _pytest-plugin-selection:
 
-Why test selection is done in two steps
----------------------------------------
+How test selection works
+------------------------
 
-The main process knows only cocotb runners; cocotb tests are discovered later, inside the simulator.
-Pytest applies ``-k`` and ``-m`` before running anything, so they first decide which cocotb runners run.
-The same options are then applied again inside the simulator to cocotb tests.
-An expression that excludes tests (``not capture``) is true for the runner, so the simulator can filter further.
-An expression that requires a test name (``capture``) is false for the runner, so nothing runs.
-``--cocotb-pytest-args`` changes arguments for the simulator side only, which makes selecting a test possible.
+The simulator collects all cocotb tests, regardless of ``-k``, ``-m`` and ``--deselect``,
+and reports them with their markers and keywords.
+The main process creates a test item for each of them and applies the selection as for any other test.
+Only the selected cocotb tests are requested from the simulator.
 
 .. _pytest-plugin-parallel:
 
 Parallel execution
 ------------------
 
-`pytest-xdist`_ schedules whole test items.
-A single cocotb runner would run all its cocotb tests in one worker, so the plugin replicates the cocotb runner once per worker
-(``-n 4`` creates ``dut[shard0]`` ... ``dut[shard3]``).
-Each replica starts a simulation that runs its own share of the cocotb tests, so workers split the tests of one design.
+`pytest-xdist`_ distributes cocotb tests between workers as any other tests.
+Each worker starts its own simulation for the cocotb runners of the cocotb tests that were scheduled to it,
+so cocotb tests of one design run in parallel in many simulators.
 
 * Test identifiers do not depend on the number of workers.
 * Each worker uses its own build directory (``<build_dir>/<worker>``, for example ``gw0``).
   This is done for :class:`~cocotb_tools.pytest.runner.FixtureRunner`.
   If your DUT fixture builds in another way, workers must not share build and result directories.
-* The design is built once per worker.
-* ``--dist loadscope`` and ``--dist loadfile`` keep replicas in the same worker, so they run one after another.
-* ``--collect-only`` does not replicate cocotb runners.
-* With more workers than tests, some replicas run an empty simulation.
+* The design is built once per worker that runs any of its cocotb tests.
+* ``--dist loadscope`` and ``--dist loadfile`` keep cocotb tests of the same module or file in the same worker,
+  so the design is built once and one simulator is used.
 
 
 .. _pytest: https://docs.pytest.org/en/stable/contents.html

@@ -16,9 +16,8 @@ from functools import wraps
 from importlib import import_module
 from inspect import isasyncgenfunction, iscoroutinefunction
 from logging import Logger, getLogger
-from multiprocessing.connection import Client
 from pathlib import Path
-from time import sleep, time
+from time import time
 from typing import Any, Callable, Literal, cast
 
 from _pytest.config import default_plugins
@@ -55,14 +54,13 @@ from cocotb._gpi_triggers import Timer
 from cocotb._test_manager import TestManager
 from cocotb.handle import SimHandleBase
 from cocotb.simtime import TimeUnit, get_sim_time
+from cocotb_tools.pytest._dut import get_scoped_params
 from cocotb_tools.pytest._fixture import (
     AsyncFixtureCachedResult,
     resolve_fixture_arg,
 )
+from cocotb_tools.pytest._rpc import RPC_IDLE_TIMEOUT, Request, Server
 from cocotb_tools.pytest._test import RunningTestSetup
-
-RETRIES: int = 10
-INTERVAL: float = 0.1  # seconds
 
 AsyncFunction = Callable[..., Awaitable]
 When = Literal["setup", "call", "teardown"]
@@ -98,7 +96,6 @@ class RegressionManager:
         *args: str,
         nodeid: str = "",
         toplevel: str = "",
-        reporter_address: str = "",
         xmlpath: str | None = None,
         test_modules: Iterable[str] | None = None,
         invocation_dir: Path | str | None = None,
@@ -107,8 +104,9 @@ class RegressionManager:
         attachments: Iterable[Path | str] | None = None,
         collect_only: bool = False,
         collect_report_file: Path | str | None = None,
-        shard_index: int = 0,
-        shard_count: int = 1,
+        dut_params: dict[str, int] | None = None,
+        rpc_address_file: Path | str | None = None,
+        idle_timeout: float = RPC_IDLE_TIMEOUT,
     ) -> None:
         """Create new instance of regression manager for cocotb tests.
 
@@ -119,17 +117,22 @@ class RegressionManager:
             xmlpath: Override the ``--junit-xml`` option.
             test_modules: List of test modules (Python modules with cocotb tests) to be loaded.
             invocation_dir: Path to directory location from where pytest was invoked.
-            reporter_address: IPC address (Unix socket, Windows pipe, TCP, ...) to tests reporter.
             seed: Initialization value for the random number generator. If not provided, use current timestamp.
             relative_to: If provided, all absolute paths will be converted to relative ones.
             attachments: List of file attachments to be included in created test reports.
             collect_only: If :data:`True`, only collect cocotb tests.
             collect_report_file: Path to file where to store reports about collected cocotb tests.
                 Reports are stored in NDJSON (Newline Delimited JSON) format, one report per line.
-            shard_index: Index of shard (from 0 to ``shard_count - 1``) of cocotb tests to run.
-            shard_count: Number of shards. Collected cocotb tests are distributed between shards in round-robin
-                fashion. Used by cocotb runners replicated for pytest-xdist workers, so each worker runs
-                only a subset of cocotb tests. If 1, run all cocotb tests.
+            dut_params: Parameters of the cocotb runner (argument name to parameter index). Only cocotb tests with
+                exactly the same parameters, for parameters with the same or a higher scope than the DUT fixture,
+                are collected. Used when the DUT fixture is parametrized, it creates a cocotb runner per parameter set.
+                If :data:`None`, cocotb tests are not filtered.
+            rpc_address_file: Path to file where to write URL of RPC server. If provided, after collecting, cocotb
+                tests are not run by this regression manager. It waits for RPC requests from the main pytest parent
+                process that runs setup, call and teardown phases of each cocotb test. See
+                :mod:`cocotb_tools.pytest._rpc`.
+            idle_timeout: Maximum time in seconds to wait for the next RPC request. Used to not leave
+                HDL simulation running forever when the main pytest parent process is gone.
         """
         self._toplevel: str = toplevel
         """Name of top level."""
@@ -156,20 +159,38 @@ class RegressionManager:
         )
         """Path to NDJSON file where to store reports about collected cocotb tests."""
 
-        self._shard_index: int = shard_index
-        """Index of shard of cocotb tests to run."""
+        self._dut_params: dict[str, int] | None = dut_params
+        """Parameters of the cocotb runner. If None, cocotb tests are not filtered."""
 
-        self._shard_count: int = shard_count
-        """Number of shards of cocotb tests."""
+        self._rpc_address_file: Path | None = (
+            Path(rpc_address_file) if rpc_address_file else None
+        )
+        """Path to file where to write URL of RPC server."""
+
+        self._idle_timeout: float = idle_timeout
+        """Maximum time in seconds to wait for the next RPC request."""
+
+        self._server: Server | None = None
+        """RPC server. It is running when handling RPC requests from the main pytest parent process."""
+
+        self._request: Request | None = None
+        """Current RPC request waiting for a response."""
+
+        self._items: dict[str, Item] = {}
+        """Collected cocotb tests by node identifier."""
+
+        self._current: Item | None = None
+        """Current cocotb test handled by RPC request."""
+
+        self._next: Item | None = None
+        """Cocotb test that will be run after the current one, needed by teardown phase."""
 
         self._scheduled: bool = False
-        self._index: int = 0
         self._finished: bool = False
         self._call_start: float | None = None
         self._sim_time_start: float = 0
         self._sim_time_unit: TimeUnit = "step"
         self._nodeid: str = nodeid
-        self._reporter_address: str = reporter_address
         self._logging_plugin: LoggingPlugin | None = None
         self._logging_root_level: int = getLogger().level
         self._logging_level: int = 0
@@ -240,8 +261,25 @@ class RegressionManager:
         # Call all pytest_configure hooks from registered plugins to configure config object
         self._session.config._do_configure()
 
+        # Selecting cocotb tests is done by the main pytest parent process. It is working on collected cocotb
+        # tests with their markers and keywords. Collect all of them, so each one can be requested by node identifier.
+        option = self._session.config.option
+
+        for name, value in (
+            ("keyword", ""),
+            ("markexpr", ""),
+            ("deselect", None),
+            ("lf", False),
+            ("failedfirst", False),
+            ("newfirst", False),
+            ("stepwise", False),
+            ("maxfail", 0),
+        ):
+            if hasattr(option, name):
+                setattr(option, name, value)
+
         if collect_only:
-            self._session.config.option.collectonly = True
+            option.collectonly = True
 
     @finish_on_exception
     def start_regression(self) -> None:
@@ -297,33 +335,13 @@ class RegressionManager:
 
         return list(filter(None, map(self._collect, items)))
 
-    @hookimpl(trylast=True)
-    def pytest_collection_modifyitems(
-        self, session: Session, config: Config, items: list[Item]
-    ) -> None:
-        """Keep only cocotb tests that belong to the shard of this cocotb runner.
-
-        Called after other plugins and options (``-k``, ``-m``, ...) selected cocotb tests. All shards
-        see exactly the same list, so every cocotb test belongs to exactly one shard.
+    @hookimpl(tryfirst=True)
+    def pytest_runtestloop(self, session: Session) -> bool:
+        """Serve RPC requests from the main pytest parent process instead of running collected cocotb tests.
 
         Args:
             session: The pytest session object.
-            config: The pytest config object.
-            items: List of collected cocotb tests, modified in-place.
         """
-        if self._shard_count <= 1:
-            return
-
-        selected: list[Item] = items[self._shard_index :: self._shard_count]
-        keep: set[int] = {id(item) for item in selected}
-        deselected: list[Item] = [item for item in items if id(item) not in keep]
-
-        if deselected:
-            config.hook.pytest_deselected(items=deselected)
-            items[:] = selected
-
-    @hookimpl(tryfirst=True)
-    def pytest_runtestloop(self, session: Session) -> bool:
         if (
             session.testsfailed
             and not session.config.option.continue_on_collection_errors
@@ -332,38 +350,18 @@ class RegressionManager:
                 f"{session.testsfailed} error{'s' if session.testsfailed != 1 else ''} during collection"
             )
 
-        if not session.config.option.collectonly and session.items:
-            item, nextitem = self._get_item()
-            item.config.hook.pytest_runtest_protocol(item=item, nextitem=nextitem)
+        if (
+            not session.config.option.collectonly
+            and session.items
+            and self._rpc_address_file
+        ):
+            self._items = {item.nodeid: item for item in session.items}
+            self._server = Server(self._rpc_address_file)
+            self._next_request()
         else:
             self._finish()
 
         return True
-
-    @hookimpl(tryfirst=True)
-    def pytest_runtest_protocol(self, item: Item, nextitem: Item | None) -> bool:
-        """Perform the runtest protocol for a single test item.
-
-        Args:
-            item: Test item for which the runtest protocol is performed.
-            nextitem: The scheduled-to-be-next test item (or ``None`` if this is the end my friend).
-        """
-        item.ihook.pytest_runtest_logstart(nodeid=item.nodeid, location=item.location)
-        self._setup(item=item, nextitem=nextitem)
-
-        return True
-
-    @property
-    def _item(self) -> Item:
-        """Get current pytest item (test)."""
-        return self._session.items[self._index]
-
-    @property
-    def _nextitem(self) -> Item | None:
-        """Get next pytest item (test) needed by test teardown phase."""
-        index: int = self._index + 1
-
-        return self._session.items[index] if index < len(self._session.items) else None
 
     def _collect(self, item: Item | Collector) -> Item | Collector | None:
         if (
@@ -376,7 +374,7 @@ class RegressionManager:
         if hasattr(item, "_fixtureinfo"):
             info: FuncFixtureInfo = item._fixtureinfo
 
-            # Name of DUT fixture
+            # Name of DUT fixture, the first one when many are decorated (the same as in the main pytest process)
             fixture_name: str | None = None
 
             # Find fixture decorated with the @cocotb_tools.pytest.fixtures.dut decorator
@@ -389,7 +387,7 @@ class RegressionManager:
                     if getattr(fixturedef.func, "__cocotb_dut_fixture__", False):
                         # Replace value from DUT fixture with the ``cocotb.top`` handler
                         _make_fixture_as_cocotb_top(info, argname)
-                        fixture_name = argname
+                        fixture_name = fixture_name or argname
 
             # Fixtures were decorated only with the @pytest.fixture, assume first argument as DUT fixture
             if (
@@ -398,6 +396,10 @@ class RegressionManager:
                 and info.argnames[0] in info.name2fixturedefs
             ):
                 _make_fixture_as_cocotb_top(info, info.argnames[0])
+                fixture_name = info.argnames[0]
+
+            if fixture_name and not self._belongs_to_runner(item, info, fixture_name):
+                return None
 
         nodeid: str = self._nodeid
         module: Module | None = item.getparent(Module)
@@ -417,6 +419,32 @@ class RegressionManager:
         item.add_marker("cocotb")
 
         return item
+
+    def _belongs_to_runner(
+        self, item: Function, info: FuncFixtureInfo, fixture_name: str
+    ) -> bool:
+        """Check if cocotb test belongs to the cocotb runner that started this simulation.
+
+        The main pytest parent process creates a cocotb runner for each parameter set of a parametrized DUT fixture.
+        This simulation must collect only cocotb tests with the same parameters of that DUT fixture.
+
+        Args:
+            item: Collected cocotb test.
+            info: Fixtures of cocotb test.
+            fixture_name: Name of DUT fixture.
+
+        Returns:
+            True if cocotb test belongs to cocotb runner of this simulation.
+        """
+        if self._dut_params is None or fixture_name not in info.name2fixturedefs:
+            return True
+
+        scope: str = info.name2fixturedefs[fixture_name][-1].scope
+
+        return (
+            get_scoped_params(getattr(item, "callspec", None), scope)
+            == self._dut_params
+        )
 
     def _call_and_report(
         self,
@@ -484,104 +512,192 @@ class RegressionManager:
             item=item, when=when, func=self._running_test.result
         )
 
+    def _next_request(self) -> None:
+        """Wait for the next RPC request from the main pytest parent process and handle it.
+
+        It blocks the simulator thread, simulation time is frozen. It is returning to the simulator only when
+        a test phase was started and needs the simulation to run. Then the completed test phase will call it again.
+        """
+        server = self._server
+
+        while server is not None and not self._finished:
+            request: Request | None = server.get(self._idle_timeout)
+
+            if request is None:
+                self._notify_idle_timeout()
+                return
+
+            self._request = request
+
+            try:
+                self._handle(request)
+            except BaseException:
+                self._fail_request(ExceptionInfo.from_current())
+
+            if self._request is not None:
+                return  # test phase was started, it will respond when completed
+
+    def _handle(self, request: Request) -> None:
+        """Handle RPC request.
+
+        Args:
+            request: Request received from the main pytest parent process.
+        """
+        if request.method == "shutdown":
+            self._respond(None)
+            self._finish()
+            return
+
+        item: Item = self._items[request.args[0]]
+        self._current = item
+
+        if request.method == "setup":
+            item.ihook.pytest_runtest_logstart(
+                nodeid=item.nodeid, location=item.location
+            )
+            self._setups.clear()
+            self._setup(item)
+        elif request.method == "call":
+            self._call_phase(item)
+        elif request.method == "teardown":
+            self._next = self._items.get(request.args[1]) if request.args[1] else None
+            self._teardowns.clear()
+            self._teardown(item)
+        else:
+            raise ValueError(f"Unknown request {request.method!r}")
+
+    def _respond(self, report: TestReport | None) -> None:
+        """Send response for the current RPC request.
+
+        Args:
+            report: Test report of the completed test phase. It is sent as JSON text.
+        """
+        request, self._request = self._request, None
+
+        if request is None:
+            return
+
+        data: Any = None
+
+        if report is not None:
+            config: Config = self._session.config
+            data = config.hook.pytest_report_to_serializable(
+                config=config, report=report
+            )
+
+        request.response.set_result(json.dumps(data, default=str))
+
+    def _fail_request(self, excinfo: ExceptionInfo) -> None:
+        """Respond to the current RPC request with an error.
+
+        Args:
+            excinfo: Exception to report to the main pytest parent process.
+        """
+        request, self._request = self._request, None
+
+        if request is not None and not request.response.done():
+            request.response.set_exception(
+                RuntimeError(f"{excinfo.typename}: {excinfo.value}")
+            )
+
+    def _notify_idle_timeout(self) -> None:
+        """No request was received for too long, the main pytest parent process is gone."""
+        try:
+            raise TimeoutError(
+                f"No RPC request from the main pytest process in {self._idle_timeout:g} seconds"
+            )
+        except BaseException:
+            self._notify_exception(ExceptionInfo.from_current())
+        finally:
+            self._finish()
+
     @finish_on_exception
     def _setup_completed(self) -> None:
         """Test setup completed callback."""
-        item: Item = self._item
-        nextitem: Item | None = self._nextitem
-
+        item: Item = self._current  # type: ignore[assignment]
         report: TestReport = self._completed(item=item, when="setup")
-        self._setup(item=item, nextitem=nextitem, report=report)
+        self._setup(item=item, report=report)
 
-    def _setup(
-        self, item: Item, nextitem: Item | None = None, report: TestReport | None = None
-    ) -> None:
-        """Test setup.
+        if self._request is None:
+            self._next_request()
+
+    def _setup(self, item: Item, report: TestReport | None = None) -> None:
+        """Test setup phase.
 
         Args:
             item: The pytest item.
-            nextitem: The next pytest item. ``None`` if there are no more pytest items.
-            report: Test report.
+            report: Test report from previous part of setup (asynchronous fixtures).
         """
         if not report:
-            self._setups.clear()
             report = self._call_and_report(item=item, when="setup")
 
         if not report.passed:
-            item.ihook.pytest_runtest_logreport(report=report)
-            self._teardown(item=item, nextitem=nextitem)
-            return
-
-        if self._setups:
+            self._complete(item, report)
+        elif self._setups:
             self._start(self._setups.popleft())
-            return
+        else:
+            self._complete(item, report)
 
-        item.ihook.pytest_runtest_logreport(report=report)
+    def _call_phase(self, item: Item) -> None:
+        """Test call phase.
 
+        Args:
+            item: The pytest item.
+        """
         self._call = None
-        report = self._call_and_report(item=item, when="call")
+        report: TestReport = self._call_and_report(item=item, when="call")
 
         if self._call:
             self._start(self._call)
         else:
-            item.ihook.pytest_runtest_logreport(report=report)
-            self._teardown(item=item, nextitem=nextitem)
+            self._complete(item, report)
 
     @finish_on_exception
     def _call_completed(self) -> None:
         """Test call completed callback."""
-        item: Item = self._item
-        nextitem: Item | None = self._nextitem
-
+        item: Item = self._current  # type: ignore[assignment]
         report: TestReport = self._completed(item=item, when="call")
-        item.ihook.pytest_runtest_logreport(report=report)
-        self._teardown(item=item, nextitem=nextitem)
+        self._complete(item, report)
+        self._next_request()
 
     @finish_on_exception
     def _teardown_completed(self) -> None:
         """Test teardown completed callback."""
-        item: Item = self._item
-        nextitem: Item | None = self._nextitem
-
+        item: Item = self._current  # type: ignore[assignment]
         report: TestReport = self._completed(item=item, when="teardown")
-        self._teardown(item=item, nextitem=nextitem, report=report)
+        self._teardown(item=item, report=report)
 
-    def _teardown(
-        self, item: Item, nextitem: Item | None = None, report: TestReport | None = None
-    ) -> None:
-        """Test teardown.
+        if self._request is None:
+            self._next_request()
+
+    def _teardown(self, item: Item, report: TestReport | None = None) -> None:
+        """Test teardown phase.
 
         Args:
             item: The pytest item.
-            nextitem: The next pytest item. ``None`` if there are no more pytest items.
-            report: Test report.
+            report: Test report from previous part of teardown (asynchronous fixtures).
         """
         if not report:
-            self._teardowns.clear()
             report = self._call_and_report(
-                item=item, when="teardown", nextitem=nextitem
+                item=item, when="teardown", nextitem=self._next
             )
 
         if self._teardowns:
             self._start(self._teardowns.popleft())
             return
 
-        item.ihook.pytest_runtest_logreport(report=report)
+        self._complete(item, report)
         item.ihook.pytest_runtest_logfinish(nodeid=item.nodeid, location=item.location)
 
-        if nextitem:
-            item, nextitem = self._pop_item()
-            item.config.hook.pytest_runtest_protocol(item=item, nextitem=nextitem)
-        else:
-            self._finish()
+    def _complete(self, item: Item, report: TestReport) -> None:
+        """Test phase completed. Log test report and send it as response to the current RPC request.
 
-    def _get_item(self) -> tuple[Item, Item | None]:
-        return self._item, self._nextitem
-
-    def _pop_item(self) -> tuple[Item, Item | None]:
-        self._index += 1
-
-        return self._get_item()
+        Args:
+            item: The pytest item.
+            report: Test report of completed test phase.
+        """
+        item.ihook.pytest_runtest_logreport(report=report)
+        self._respond(report)
 
     def _notify_exception(self, excinfo: ExceptionInfo) -> None:
         self._session.exitstatus = ExitCode.INTERNAL_ERROR
@@ -593,12 +709,24 @@ class RegressionManager:
 
         self._finished = True
 
+        # HDL simulation ended, do not leave the main pytest parent process waiting for a response
+        if self._request is not None:
+            self._fail_request(
+                ExceptionInfo.from_exception(
+                    SimFailure("HDL simulation finished before test phase completed")
+                )
+            )
+
         self._session.config.hook.pytest_sessionfinish(
             session=self._session,
             exitstatus=self._session.exitstatus,
         )
 
         self._session.config._ensure_unconfigure()
+
+        if self._server is not None:
+            self._server.close()
+
         self._shutdown()
 
     @hookimpl(tryfirst=True)
@@ -846,26 +974,6 @@ class RegressionManager:
         return report
 
     @hookimpl(tryfirst=True)
-    def pytest_runtest_logreport(self, report: TestReport) -> None:
-        if self._reporter_address:
-            config: Config = self._session.config
-
-            data: dict[str, Any] = config.hook.pytest_report_to_serializable(
-                config=config, report=report
-            )
-
-            for retry in range(RETRIES, -1, -1):
-                try:
-                    with Client(self._reporter_address) as client:
-                        client.send(data)
-                    return
-                except Exception:
-                    if retry:
-                        sleep(INTERVAL)
-                    else:
-                        self._notify_exception(ExceptionInfo.from_current())
-
-    @hookimpl(tryfirst=True)
     def pytest_collectreport(self, report: CollectReport) -> None:
         """Create report about collected tests to pytest plugin parent process.
 
@@ -882,10 +990,19 @@ class RegressionManager:
 
         config: Config = self._session.config
 
-        # Pytest does not serialize collected nodes (result), send only their node identifiers
-        # that will be used by the pytest plugin parent process to create representation of cocotb tests
-        report.__dict__["nodeids"] = [
-            node.nodeid for node in report.result if isinstance(node, Item)
+        # Pytest does not serialize collected nodes (result), send only what is needed by the pytest plugin
+        # parent process to create representation of cocotb tests and to select them (-k, -m)
+        report.__dict__["tests"] = [
+            {
+                "nodeid": node.nodeid,
+                "keywords": sorted(set(node.keywords) | set(node.listextrakeywords())),
+                "markers": [
+                    {"name": mark.name, "args": mark.args, "kwargs": mark.kwargs}
+                    for mark in node.iter_markers()
+                ],
+            }
+            for node in report.result
+            if isinstance(node, Item)
         ]
 
         data: dict[str, Any] = config.hook.pytest_report_to_serializable(
@@ -894,7 +1011,7 @@ class RegressionManager:
 
         # JSON without indentation never contains a raw newline, so it is safe to use it as a record separator
         with self._collect_report_file.open("a") as fp:
-            fp.write(json.dumps(data) + "\n")
+            fp.write(json.dumps(data, default=repr) + "\n")
 
     def _add_teardown(
         self,
